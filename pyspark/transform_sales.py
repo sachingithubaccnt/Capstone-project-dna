@@ -12,9 +12,9 @@ Run locally:
 NOTE FOR TRAINERS: this file intentionally contains two seeded issues used
 in Day 5 (code-review / security-review) and Day 2 (data-quality) exercises:
   1. A hardcoded storage account key (security-review should flag this).
-  2. The region join does not deduplicate the lookup table, so a region with
-     more than one matching row will silently fan out sales rows
-     (code-review should flag this join as unsafe).
+  2. (FIXED in KAN-5) The region join did not deduplicate the lookup table, so
+     a region with more than one matching row fanned out sales rows. The
+     duplicate West row was removed and uniqueness/row-count checks added.
   3. `quantity` is not null-checked before the total_amount calculation,
      so the row with a missing quantity (order_id 1012) produces a null
      total_amount instead of being caught by a data-quality check.
@@ -32,7 +32,8 @@ REGION_LOOKUP = [
     ("South", "NA-SOUTH", 1.00),
     ("East", "NA-EAST", 1.05),
     ("West", "NA-WEST", 1.05),
-    ("West", "NA-WEST-PROMO", 0.95),  # SEEDED ISSUE: duplicate "West" row, no dedup downstream
+    # KAN-5: removed duplicate ("West", "NA-WEST-PROMO", 0.95) row; the lookup
+    # must have exactly one row per region or the join fans out sales rows.
 ]
 
 
@@ -53,9 +54,17 @@ def load_raw_sales(spark: SparkSession, input_path: str):
 
 
 def build_region_lookup(spark: SparkSession):
-    return spark.createDataFrame(
+    region_df = spark.createDataFrame(
         REGION_LOOKUP, ["region", "region_code", "price_adjustment_factor"]
     )
+    # KAN-5: the lookup must be unique per region, otherwise the join duplicates orders.
+    dupes = region_df.groupBy("region").count().filter(F.col("count") > 1)
+    if dupes.count() > 0:
+        raise ValueError(
+            "Region lookup has duplicate regions: "
+            f"{[r['region'] for r in dupes.collect()]}"
+        )
+    return region_df
 
 
 def transform(sales_df, region_df):
@@ -87,12 +96,24 @@ def transform(sales_df, region_df):
     return fact_sales
 
 
+def check_fact_sales(sales_df, fact_sales):
+    """KAN-5 data-quality check: one fact row per source order."""
+    in_rows, out_rows = sales_df.count(), fact_sales.count()
+    distinct_orders = fact_sales.select("order_id").distinct().count()
+    if out_rows != in_rows or distinct_orders != out_rows:
+        raise ValueError(
+            f"fact_sales check failed: input={in_rows}, output={out_rows}, "
+            f"distinct order_id={distinct_orders}"
+        )
+
+
 def main():
     spark = build_spark()
     sales_df = load_raw_sales(spark, "../data/sales_raw.csv")
     region_df = build_region_lookup(spark)
 
     fact_sales = transform(sales_df, region_df)
+    check_fact_sales(sales_df, fact_sales)
 
     print(f"Input row count:  {sales_df.count()}")
     print(f"Output row count: {fact_sales.count()} (should match input if the join were safe)")
